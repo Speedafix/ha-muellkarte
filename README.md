@@ -2,6 +2,8 @@
 
 Eigene Lovelace-Karte für den Abfall-Kalender in Home Assistant.
 
+![Müllkarte Vorschau](images/preview.svg)
+
 - Vorne: nächste Abholung in einer Zeile (56 px hoch, wie die alte Trash-Card).
   Stehen an einem Tag zwei Abholungen an, stehen beide Namen in der Zeile.
 - Klick auf die Karte: eigenes Popup mit den nächsten 7 Terminen.
