@@ -1,7 +1,13 @@
 // Müllkarte – eigene Lovelace-Karte für Christians Abfall-Kalender.
 // Vorne: nächste Abholung in einer Zeile (56 px wie die alte Trash-Card).
 // Klick: eigenes Popup mit den nächsten 7 Terminen.
-const VERSION = "0.1.1";
+//
+// Wichtig zur Kalender-API: GET calendars/<entity> liefert start/end als
+// Objekte – ganztägig {date: "2026-12-28"}, mit Uhrzeit
+// {dateTime: "2026-12-28T07:00:00+01:00"}. Nur calendar.get_events
+// liefert Strings. Beides wird hier geparst (Bugfix 0.1.2: vorher wurde
+// new Date(objekt) ungültig und jeder Termin weggefiltert).
+const VERSION = "0.1.2";
 
 const TYPES = [
   { match: /gelber sack|plastik|wertstoff/i, icon: "mdi:recycle-variant", bg: "#f5c518", fg: "#1a1a1a" },
@@ -33,6 +39,36 @@ function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+// Kalender-Zeit in allen Formen parsen, die HA liefert:
+//   {date: "2026-12-28"}            ganztägig (REST-API)
+//   {dateTime: "2026-12-28T07:00…"} mit Uhrzeit (REST-API)
+//   "2026-12-28" / ISO-String       (calendar.get_events)
+// Datum ohne Uhrzeit immer als lokale Mitternacht lesen, nicht UTC.
+function parseCalTime(value) {
+  if (!value) return null;
+  if (typeof value === "object") {
+    if (value.dateTime) return parseCalTime(value.dateTime);
+    if (value.date_time) return parseCalTime(value.date_time);
+    if (value.date) return parseCalTime(value.date);
+    return null;
+  }
+  const s = String(value).trim();
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (dateOnly) return new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]));
+  const d = new Date(s);
+  return isNaN(d) ? null : d;
+}
+
+function normalizeEvent(raw) {
+  const start = parseCalTime(raw && (raw.start ?? raw.start_date_time ?? raw.start_date));
+  if (!start) return null;
+  let end = parseCalTime(raw.end ?? raw.end_date_time ?? raw.end_date);
+  // Ganztägig ist das Ende exklusiv (Tag danach). Fehlt es oder liegt es
+  // nicht nach dem Start, gilt der Termin bis zum nächsten Tag.
+  if (!end || end <= start) end = new Date(start.getTime() + 86400000);
+  return { summary: (raw && raw.summary) || "Abholung", start, end };
+}
+
 class MuellkarteCard extends HTMLElement {
   constructor() {
     super();
@@ -41,6 +77,9 @@ class MuellkarteCard extends HTMLElement {
     this._error = null;
     this._open = false;
     this._fetchedAt = 0;
+    this._fetching = null;
+    this._overlay = null;
+    this._onKeydown = (ev) => { if (ev.key === "Escape") this._close(); };
   }
   setConfig(config) {
     // Nie werfen: ein Wurf hier zeigt in HA nur "Konfigurationsfehler".
@@ -49,6 +88,7 @@ class MuellkarteCard extends HTMLElement {
     this._render();
   }
   connectedCallback() { this._render(); if (this._hass) this._fetch(); }
+  disconnectedCallback() { this._close(); }
   set hass(hass) {
     this._hass = hass;
     if (Date.now() - this._fetchedAt > 30 * 60 * 1000) this._fetch();
@@ -57,28 +97,37 @@ class MuellkarteCard extends HTMLElement {
   getGridOptions() { return { columns: 6, rows: 1, min_columns: 3, min_rows: 1 }; }
   static getStubConfig() { return { entity: "calendar.apps_by_abfall_5" }; }
 
-  async _fetch() {
-    if (!this._hass || !this._config) return;
+  async _fetch(force = false) {
+    if (!this._hass || !this._config || !this._config.entity) return;
+    if (this._fetching) return this._fetching;
+    if (!force && Date.now() - this._fetchedAt < 60 * 1000) return;
     this._fetchedAt = Date.now();
     const now = new Date();
     const end = new Date(now.getTime() + this._config.days * 86400000);
-    try {
-      const raw = await this._hass.callApi(
-        "GET",
-        `calendars/${this._config.entity}?start=${encodeURIComponent(startOfDay(now).toISOString())}&end=${encodeURIComponent(end.toISOString())}`
-      );
-      const [dh, dm] = String(this._config.drop_today_after).split(":").map(Number);
-      this._events = (raw || [])
-        .map((e) => ({ summary: e.summary || "Abholung", start: new Date(e.start), end: new Date(e.end) }))
-        .filter((e) => !isNaN(e.start) && e.end > now)
-        .filter((e) => !(dayDiff(e.start, now) === 0 && (now.getHours() > dh || (now.getHours() === dh && now.getMinutes() >= dm))))
-        .sort((a, b) => a.start - b.start);
-      this._error = null;
-    } catch (err) {
-      this._error = "Kalender nicht lesbar";
-      this._events = [];
-    }
-    this._render();
+    this._fetching = (async () => {
+      try {
+        const raw = await this._hass.callApi(
+          "GET",
+          `calendars/${this._config.entity}?start=${encodeURIComponent(startOfDay(now).toISOString())}&end=${encodeURIComponent(end.toISOString())}`
+        );
+        const [dh, dm] = String(this._config.drop_today_after).split(":").map(Number);
+        const dropToday = now.getHours() > dh || (now.getHours() === dh && now.getMinutes() >= dm);
+        this._events = (Array.isArray(raw) ? raw : [])
+          .map(normalizeEvent)
+          .filter(Boolean)
+          .filter((e) => e.end > now)
+          .filter((e) => !(dropToday && dayDiff(e.start, now) === 0))
+          .sort((a, b) => a.start - b.start);
+        this._error = null;
+      } catch (err) {
+        this._error = "Kalender nicht lesbar";
+        this._events = [];
+      } finally {
+        this._fetching = null;
+      }
+      this._render();
+    })();
+    return this._fetching;
   }
 
   _front() {
@@ -104,18 +153,66 @@ class MuellkarteCard extends HTMLElement {
     };
   }
 
-  _render() {
-    if (!this._config) return;
-    const f = this._front();
+  _openPopup() {
+    this._open = true;
+    this._render();
+    this._fetch(true);
+  }
+  _close() {
+    this._open = false;
+    if (this._overlay) { this._overlay.remove(); this._overlay = null; }
+    document.removeEventListener("keydown", this._onKeydown);
+  }
+
+  // Popup als Portal direkt an document.body: position:fixed innerhalb der
+  // Karte kann durch transform/overflow der Dashboard-Umgebung verschoben
+  // oder abgeschnitten werden, dann sieht der Klick nach "nichts" aus.
+  _renderOverlay() {
     const now = new Date();
     const rows = (this._events || []).slice(0, this._config.count).map((e) => {
       const t = typeOf(e.summary);
-      return `<div class="row">
-        <span class="chip" style="background:${t.bg};color:${t.fg}"><ha-icon icon="${t.icon}"></ha-icon></span>
-        <span class="grow"><span class="name">${esc(e.summary)}</span>
-        <span class="date">${fmtWeekday(e.start)}, ${fmtDate(e.start)}</span></span>
-        <span class="rel">${relLabel(e.start, now)}</span></div>`;
+      return `<div class="mk-row">
+        <span class="mk-chip" style="background:${t.bg};color:${t.fg}"><ha-icon icon="${t.icon}"></ha-icon></span>
+        <span class="mk-grow"><span class="mk-name">${esc(e.summary)}</span>
+        <span class="mk-date">${fmtWeekday(e.start)}, ${fmtDate(e.start)}</span></span>
+        <span class="mk-rel">${relLabel(e.start, now)}</span></div>`;
     }).join("");
+    if (!this._overlay) {
+      this._overlay = document.createElement("div");
+      document.body.appendChild(this._overlay);
+      document.addEventListener("keydown", this._onKeydown);
+    }
+    this._overlay.innerHTML = `
+    <style>
+      .mk-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9998}
+      .mk-popup{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:9999;
+        width:min(92vw,430px);max-height:86vh;overflow:auto;border-radius:18px;padding:18px;box-sizing:border-box;
+        background:var(--ha-card-background,#1c1c1e);color:var(--primary-text-color,#fff);
+        box-shadow:0 18px 50px rgba(0,0,0,.5);font-family:var(--paper-font-body1_-_font-family,Roboto,sans-serif)}
+      .mk-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+      .mk-head h2{margin:0;font-size:20px}
+      .mk-close{border:0;background:transparent;color:inherit;font-size:26px;cursor:pointer;line-height:1;padding:4px 8px}
+      .mk-row{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid rgba(127,127,127,.25)}
+      .mk-chip{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;flex:none}
+      .mk-chip ha-icon{--mdc-icon-size:24px}
+      .mk-grow{flex:1;min-width:0;display:flex;flex-direction:column}
+      .mk-name{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .mk-date{font-size:13px;opacity:.75}
+      .mk-rel{font-size:13px;opacity:.85;flex:none}
+      .mk-empty{opacity:.75;padding:12px 0}
+    </style>
+    <div class="mk-backdrop"></div>
+    <div class="mk-popup" role="dialog" aria-label="Müllabfuhr">
+      <div class="mk-head"><h2>Müllabfuhr</h2><button class="mk-close" aria-label="Schließen">×</button></div>
+      ${rows || '<div class="mk-empty">Keine Termine gefunden.</div>'}
+    </div>`;
+    this._overlay.querySelector(".mk-backdrop").addEventListener("click", () => this._close());
+    this._overlay.querySelector(".mk-close").addEventListener("click", () => this._close());
+  }
+
+  _render() {
+    if (!this._config) return;
+    const f = this._front();
     this.shadowRoot.innerHTML = `
     <style>
       :host{display:block}
@@ -123,40 +220,17 @@ class MuellkarteCard extends HTMLElement {
         display:flex;align-items:center;gap:12px;padding:0 14px;cursor:pointer;box-sizing:border-box;
         box-shadow:var(--ha-card-box-shadow);overflow:hidden;-webkit-tap-highlight-color:transparent}
       .card ha-icon{--mdc-icon-size:26px;flex:none}
-      .txt{min-width:0}
+      .txt{flex:1;min-width:0}
       .title{font-size:16px;font-weight:600;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
       .sub{font-size:13px;opacity:.85;line-height:1.15;white-space:nowrap}
-      .txt{flex:1}
       .diag .sub{text-align:right}
-      .backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:9998;display:${this._open ? "block" : "none"}}
-      .popup{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:9999;
-        width:min(92vw,430px);max-height:86vh;overflow:auto;border-radius:18px;padding:18px;box-sizing:border-box;
-        background:var(--ha-card-background,#1c1c1e);color:var(--primary-text-color,#fff);
-        display:${this._open ? "block" : "none"};box-shadow:0 18px 50px rgba(0,0,0,.5)}
-      .head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
-      .head h2{margin:0;font-size:20px}
-      .close{border:0;background:transparent;color:inherit;font-size:26px;cursor:pointer;line-height:1;padding:4px 8px}
-      .row{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid rgba(127,127,127,.25)}
-      .chip{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;flex:none}
-      .chip ha-icon{--mdc-icon-size:24px}
-      .grow{flex:1;min-width:0;display:flex;flex-direction:column}
-      .name{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      .date{font-size:13px;opacity:.75}
-      .rel{font-size:13px;opacity:.85;flex:none}
-      .empty{opacity:.75;padding:12px 0}
     </style>
     <div class="card${f.diagonal ? " diag" : ""}" role="button" aria-label="Müllabfuhr, nächste Termine anzeigen">
       <ha-icon icon="${f.icon}"></ha-icon>
       <div class="txt"><div class="title">${esc(f.title)}</div><div class="sub">${esc(f.sub)}</div></div>
-    </div>
-    <div class="backdrop"></div>
-    <div class="popup" role="dialog" aria-label="Müllabfuhr">
-      <div class="head"><h2>Müllabfuhr</h2><button class="close" aria-label="Schließen">×</button></div>
-      ${rows || '<div class="empty">Keine Termine gefunden.</div>'}
     </div>`;
-    this.shadowRoot.querySelector(".card").addEventListener("click", () => { this._open = true; this._fetch(); this._render(); });
-    this.shadowRoot.querySelector(".backdrop").addEventListener("click", () => { this._open = false; this._render(); });
-    this.shadowRoot.querySelector(".close").addEventListener("click", () => { this._open = false; this._render(); });
+    this.shadowRoot.querySelector(".card").addEventListener("click", () => this._openPopup());
+    if (this._open) this._renderOverlay();
   }
 }
 
