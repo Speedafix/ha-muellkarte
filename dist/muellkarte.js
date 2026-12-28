@@ -1,7 +1,7 @@
 // Müllkarte – eigene Lovelace-Karte für Christians Abfall-Kalender.
 // Vorne: nächste Abholung in einer Zeile (56 px wie die alte Trash-Card).
 // Klick: eigenes Popup mit den nächsten 7 Terminen.
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 
 const TYPES = [
   { match: /gelber sack|plastik|wertstoff/i, icon: "mdi:recycle-variant", bg: "#f5c518", fg: "#1a1a1a" },
@@ -43,15 +43,18 @@ class MuellkarteCard extends HTMLElement {
     this._fetchedAt = 0;
   }
   setConfig(config) {
-    if (!config || !config.entity) throw new Error("entity (Kalender) fehlt");
-    this._config = { count: 7, days: 180, drop_today_after: "11:00", ...config };
+    // Nie werfen: ein Wurf hier zeigt in HA nur "Konfigurationsfehler".
+    this._config = { count: 7, days: 180, drop_today_after: "11:00", ...(config || {}) };
+    if (!this._config.entity) this._error = "Kalender fehlt (entity)";
     this._render();
   }
+  connectedCallback() { this._render(); if (this._hass) this._fetch(); }
   set hass(hass) {
     this._hass = hass;
     if (Date.now() - this._fetchedAt > 30 * 60 * 1000) this._fetch();
   }
   getCardSize() { return 1; }
+  getGridOptions() { return { columns: 6, rows: 1, min_columns: 3, min_rows: 1 }; }
   static getStubConfig() { return { entity: "calendar.apps_by_abfall_5" }; }
 
   async _fetch() {
