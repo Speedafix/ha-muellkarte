@@ -5,7 +5,7 @@ Eigene Lovelace-Karte für den Abfall-Kalender in Home Assistant.
 ![Müllkarte Vorschau](images/preview.png)
 
 - Vorne: nächste Abholung in einer Zeile (56 px hoch, wie die alte Trash-Card).
-  Stehen an einem Tag zwei Abholungen an, stehen beide Namen in der Zeile.
+  Stehen an einem Tag zwei Abholungen an, teilt ein diagonaler Schnitt die Zeile in beide Farben.
 - Klick auf die Karte: eigenes Popup mit den nächsten 7 Terminen.
 - Farben und Icons je Abfallart: Gelber Sack gelb, Papier blau,
   Graue Tonne grau, Bio grün, Christbaum grün, sonst lila.
@@ -20,7 +20,7 @@ JavaScript-Modul eintragen, falls HACS das nicht selbst tut.
 
 ```yaml
 type: custom:muellkarte-card
-entity: calendar.apps_by_abfall_5
+entity: calendar.abfall # eigene Kalender-Entität eintragen
 count: 7
 grid_options:
   columns: 6
