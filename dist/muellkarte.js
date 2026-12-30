@@ -7,7 +7,7 @@
 // {dateTime: "2026-12-28T07:00:00+01:00"}. Nur calendar.get_events
 // liefert Strings. Beides wird hier geparst (Bugfix 0.1.2: vorher wurde
 // new Date(objekt) ungültig und jeder Termin weggefiltert).
-const VERSION = "0.1.2";
+const VERSION = "0.1.3";
 
 const TYPES = [
   { match: /gelber sack|plastik|wertstoff/i, icon: "mdi:recycle-variant", bg: "#f5c518", fg: "#1a1a1a" },
@@ -95,7 +95,10 @@ class MuellkarteCard extends HTMLElement {
   }
   getCardSize() { return 1; }
   getGridOptions() { return { columns: 6, rows: 1, min_columns: 3, min_rows: 1 }; }
-  static getStubConfig() { return { entity: "calendar.apps_by_abfall_5" }; }
+  static getStubConfig(hass) {
+    const entity = Object.keys(hass?.states || {}).find((id) => id.startsWith("calendar."));
+    return { entity: entity || "calendar.abfall" };
+  }
 
   async _fetch(force = false) {
     if (!this._hass || !this._config || !this._config.entity) return;
